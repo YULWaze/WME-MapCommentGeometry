@@ -164,7 +164,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 	function addControlsToMapCommentEditPanel() {
 		if (!hasSelectedFeatures('mapComment')) return;
 
-		const lockRegion = $(".lock-edit-region");
+		const lockRegion = $(".lock-edit-view");
 
 		const createJoystick = (areas, buttons) => {
 			const unassignedAreas = new Set(areas.flat());
