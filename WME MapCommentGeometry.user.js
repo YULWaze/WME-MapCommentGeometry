@@ -11,7 +11,7 @@
 // @downloadURL		https://raw.githubusercontent.com/YULWaze/WME-MapCommentGeometry/main/WME%20MapCommentGeometry.user.js
 // @updateURL		https://raw.githubusercontent.com/YULWaze/WME-MapCommentGeometry/main/WME%20MapCommentGeometry.user.js
 // @supportURL		https://github.com/YULWaze/WME-MapCommentGeometry/issues/new/choose
-// @version 		2026.08.01
+// @version 		2026.12.04
 // ==/UserScript==
 
 /* global W */
@@ -164,7 +164,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 	function addControlsToMapCommentEditPanel() {
 		if (!hasSelectedFeatures('mapComment')) return;
 
-		const lockRegion = $(".lock-edit-region");
+		const lockRegion = $(".lock-level-ranks");
 
 		const createJoystick = (areas, buttons) => {
 			const unassignedAreas = new Set(areas.flat());
