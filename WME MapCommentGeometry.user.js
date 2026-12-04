@@ -164,7 +164,11 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 	function addControlsToMapCommentEditPanel() {
 		if (!hasSelectedFeatures('mapComment')) return;
 
-		const lockRegion = $(".lock-level-ranks");
+		const lockRegion = $(".lock-edit-view");
+    if (!lockRegion.length) {
+      console.warn("Unable to find the lock level edit region to relatively append the map comment's controls");
+      return;
+    }
 
 		const createJoystick = (areas, buttons) => {
 			const unassignedAreas = new Set(areas.flat());
@@ -645,7 +649,10 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
     function addWMESelectSegmentbutton() {
       if (!wmeSdk.Editing.getSelection()) return;
-      if (document.getElementById("MapCommentGeo") !== null) return; // duplicate avoidance
+      if (document.getElementById("MapCommentGeo") !== null) {
+        console.warn("An existing block of the script's controls is found. Exiting early to avoid duplicate controls");
+        return; // duplicate avoidance
+      }
 
       function getFeatureHumanReadableName(type) {
         const defaultSymbol = Symbol.for('DEFAULT');
@@ -873,7 +880,12 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
       rootContainer.append(mapNoteWidthControls);
 
-      $("#segment-edit-general").append(rootContainer);
+      const targetPanel = $('#segment-edit-general');
+      if (!targetPanel.length) {
+        console.warn("Unable to find the segment's general edit panel tab to relatively append the controls");
+        return;
+      }
+      targetPanel.append(rootContainer);
 
       WazeWrap.Interface.ShowScriptUpdate(SCRIPT_NAME, SCRIPT_VERSION, UPDATE_NOTES, "");
 
