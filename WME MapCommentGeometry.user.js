@@ -155,6 +155,67 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
   const DefaultCommentWidth = 10;
   let TheCommentWidth;
 
+  const LAYER_CHECKBOX_WAIT_MS = 1000;
+  const FEATURE_LAYERS = {
+    mapComment: { layerName: "mapComments" },
+    venue: { layerName: "venues" },
+    "permanentHazard.schoolZone": {
+      layerName: "permanentHazards",
+      subCheckboxId: "layer-switcher-item_permanent_hazard_school_zone",
+    },
+  };
+
+  function enableLayerCheckbox(checkboxId) {
+    const checkbox = document.getElementById(checkboxId);
+    if (!checkbox || checkbox.checked) {
+      return;
+    }
+
+    if (!checkbox.disabled) {
+      checkbox.click();
+      return;
+    }
+
+    // WME clears checkbox.disabled asynchronously after the parent group turns on.
+    const deadline = Date.now() + LAYER_CHECKBOX_WAIT_MS;
+    function tryEnable() {
+      if (checkbox.checked || !checkbox.isConnected) {
+        return;
+      }
+      if (!checkbox.disabled) {
+        checkbox.click();
+        return;
+      }
+      if (Date.now() < deadline) {
+        requestAnimationFrame(tryEnable);
+      }
+    }
+    requestAnimationFrame(tryEnable);
+  }
+
+  function ensureFeatureLayerVisible(featureType) {
+    const layerConfig = FEATURE_LAYERS[featureType];
+    if (!layerConfig) {
+      return;
+    }
+
+    try {
+      if (!wmeSdk.LayerSwitcher.getWMELayerVisibility({ layerName: layerConfig.layerName })) {
+        wmeSdk.LayerSwitcher.setWMELayerVisibility({
+          layerName: layerConfig.layerName,
+          isVisible: true,
+        });
+      }
+    } catch (error) {
+      console.warn(`Unable to enable WME layer "${layerConfig.layerName}":`, error);
+      return;
+    }
+
+    if (layerConfig.subCheckboxId) {
+      enableLayerCheckbox(layerConfig.subCheckboxId);
+    }
+  }
+
 	function hasSelectedFeatures(featureType) {
 		const selection = wmeSdk.Editing.getSelection();
 		if (!selection) return false;
@@ -711,6 +772,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         $createBtn.click(() => {
           const geometry = getGeometryOfSelection(geometryOptions);
           const newFeature = addNewFeature(geometry);
+          ensureFeatureLayerVisible(featureType);
           wmeSdk.Editing.setSelection({
             selection: {
               ids: [newFeature.id],
@@ -837,6 +899,8 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
           name: getNearestSchoolName(geometry),
           //speedLimit: 20,
         });
+
+        ensureFeatureLayerVisible('permanentHazard.schoolZone');
 
         wmeSdk.Editing.setSelection({
           selection: {
