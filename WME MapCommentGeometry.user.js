@@ -2,26 +2,33 @@
 // @name 			WME MapCommentGeometry
 // @author			YUL_
 // @description 	This script allows creating various map features around selected road segments. Additionally, it allows creating map comments shaped as cameras and arrows.
-// @match			*://*.waze.com/*editor*
-// @exclude			*://*.waze.com/user/editor*
-// @grant 			none
+// @match			https://www.waze.com/editor*
+// @match			https://www.waze.com/*/editor*
+// @match			https://beta.waze.com/editor*
+// @match			https://beta.waze.com/*/editor*
+// @exclude			https://www.waze.com/user/editor*
+// @exclude			https://www.waze.com/*/user/editor*
+// @exclude			https://beta.waze.com/user/editor*
+// @exclude			https://beta.waze.com/*/user/editor*
+// @grant			GM_xmlhttpRequest
+// @grant			unsafeWindow
+// @connect			raw.githubusercontent.com
 // @require			https://greasyfork.org/scripts/24851-wazewrap/code/WazeWrap.js
+// @require			https://update.greasyfork.org/scripts/509664/WME%20Utils%20-%20Bootstrap.js
 // @require			https://cdn.jsdelivr.net/gh/TheEditorX/wme-sdk-plus@latest/wme-sdk-plus.js
 // @require			https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js
 // @downloadURL		https://raw.githubusercontent.com/YULWaze/WME-MapCommentGeometry/main/WME%20MapCommentGeometry.user.js
 // @updateURL		https://raw.githubusercontent.com/YULWaze/WME-MapCommentGeometry/main/WME%20MapCommentGeometry.user.js
 // @supportURL		https://github.com/YULWaze/WME-MapCommentGeometry/issues/new/choose
-// @version 		2026.12.20
+// @version 		2026.12.21
 // ==/UserScript==
 
-/* global W */
-/* global OpenLayers */
-/* ecmaVersion 2017 */
-/* global require */
+/* global bootstrap */
+/* global GM_info */
+/* global initWmeSdkPlus */
+/* global turf */
 /* global $ */
-/* global _ */
 /* global WazeWrap */
-/* eslint curly: ["warn", "multi-or-nest"] */
 
 // Hacked together by YUL_ based on WME Street to River and WME Wazer Creater
 // Thanks to MapOMatic for fixing WME Wazer Creater
@@ -52,17 +59,36 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 */
 
 (async function () {
-  await SDK_INITIALIZED;
-  const UPDATE_NOTES = "Added auto-detection of the school name creating school zones. Added a 'Create schoolzone using drawline' button to create a school zone from a drawn line instead of the whole selected segment.";
+  const UPDATE_NOTES = "Simplified custom arrow and road polygons<br>Changed how multi-segment polygons are created";
   const SCRIPT_NAME = GM_info.script.name;
   const SCRIPT_VERSION = GM_info.script.version;
   const idTitle = 0;
   const idNewMapComment = 1;
   const idExistingMapComment = 2;
-  const wmeSdk = getWmeSdk({ scriptId: "wme-map-comment-geometry", scriptName: "WME Map Comment Geometry" });
-  if (!wmeSdk.State.isInitialized())
-    await wmeSdk.Events.once({ eventName: "wme-initialized" });
-  await initWmeSdkPlus(wmeSdk);
+  const COMMENT_WIDTH_OPTIONS = new Set([10, 20, 30, 40, 50, 100]);
+  const DEG_TO_RAD = Math.PI / 180;
+  const SNACKBAR_AUTO_REMOVE_MS = 5000;
+  const BUFFER_STEPS = 4;
+  const SIMPLIFY_OPTIONS = { tolerance: 0.000003, highQuality: true };
+
+  let wmeSdk;
+  let sdkPlusInitPromise = null;
+  try {
+    wmeSdk = await bootstrap({
+      scriptId: "wme-map-comment-geometry",
+      scriptName: "WME Map Comment Geometry",
+      mode: "async",
+      scriptUpdateMonitor: {
+        downloadUrl: GM_info.script.downloadURL,
+        metaUrl: GM_info.script.updateURL,
+      },
+    });
+  } catch (error) {
+    console.error(`${SCRIPT_NAME}: Initialization failed.`, error);
+    return;
+  }
+  void ensureSchoolZoneWriteSupport();
+  WazeWrap.Interface.ShowScriptUpdate(SCRIPT_NAME, SCRIPT_VERSION, UPDATE_NOTES, "");
 
   const CameraLeftPoints = [
     [11, 6],
@@ -153,7 +179,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
   // sel.attributes.roadType: 1 = Street, 2 = PS, 3 = Freeway, 4 = Ramp, 6 = MH, 7 = mH, 8 = Offroad, 17 = Private, 20 = Parking lot
   //	const CommentWidths = [15,20,40,15,15,30,30];
   const DefaultCommentWidth = 10;
-  let TheCommentWidth;
 
   const LAYER_CHECKBOX_WAIT_MS = 1000;
   const FEATURE_LAYERS = {
@@ -193,15 +218,18 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     requestAnimationFrame(tryEnable);
   }
 
-  function ensureFeatureLayerVisible(featureType) {
+  async function ensureFeatureLayerVisible(featureType) {
     const layerConfig = FEATURE_LAYERS[featureType];
     if (!layerConfig) {
       return;
     }
 
     try {
-      if (!wmeSdk.LayerSwitcher.getWMELayerVisibility({ layerName: layerConfig.layerName })) {
-        wmeSdk.LayerSwitcher.setWMELayerVisibility({
+      const isVisible = await wmeSdk.LayerSwitcher.getWMELayerVisibility({
+        layerName: layerConfig.layerName,
+      });
+      if (!isVisible) {
+        await wmeSdk.LayerSwitcher.setWMELayerVisibility({
           layerName: layerConfig.layerName,
           isVisible: true,
         });
@@ -216,14 +244,23 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     }
   }
 
-	function hasSelectedFeatures(featureType) {
-		const selection = wmeSdk.Editing.getSelection();
-		if (!selection) return false;
+	async function hasSelectedFeatures(featureType) {
+		const selection = await wmeSdk.Editing.getSelection();
+		if (!selection) {
+			return false;
+		}
 		return selection.objectType === featureType;
 	}
 
-	function addControlsToMapCommentEditPanel() {
-		if (!hasSelectedFeatures('mapComment')) return;
+	async function addControlsToMapCommentEditPanel() {
+		if (!(await hasSelectedFeatures('mapComment'))) {
+			return;
+		}
+
+		if (document.getElementById("MapCommentGeoShapes") !== null) {
+			console.warn("Existing map comment shape controls found. Exiting early to avoid duplicate controls.");
+			return;
+		}
 
 		const lockRegion = $(".lock-edit-view");
     if (!lockRegion.length) {
@@ -274,8 +311,9 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 					$icon.css("color", "#000");
 				}
 				$btn.append($icon);
-				$btn.click((e) => e.target.blur());
-				if (handler) $btn.click(handler);
+				if (handler && isSelectable) {
+					bindButtonAction($btn, `apply shape (${name})`, handler);
+				}
 				joystickContainer.append($btn);
 				buttonElements[name] = $btn;
 			});
@@ -340,7 +378,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 			return $container;
 		};
 
-		const joysticksContainers = $('<div class="form-group" style="display: flex; gap: 12px" />');
+		const joysticksContainers = $('<div id="MapCommentGeoShapes" class="form-group" style="display: flex; gap: 12px" />');
 		joysticksContainers.append(
 			createDPadControl("Cameras", [
 				{ name: DPAD_AREA.Up, handler: createUCamera },
@@ -362,17 +400,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
 		lockRegion.before(joysticksContainers);
 	}
-
-  async function waitForMapCommentSelection() {
-    if (hasSelectedFeatures('mapComment')) return wmeSdk.Editing.getSelection().ids[0];
-
-    await wmeSdk.Events.once({
-      eventName: "wme-selection-changed",
-    });
-
-    if (hasSelectedFeatures('mapComment')) return wmeSdk.Editing.getSelection().ids[0];
-    return null;
-  }
 
    /**
    * Removes holes from a polygon geometry, keeping only the outer ring.
@@ -412,7 +439,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     const leftWing = turf.destination(turf.point(lastPoint), arrowSize, direction + 90, { units: "meters" });
     const rightWing = turf.destination(turf.point(lastPoint), arrowSize, direction - 90, { units: "meters" });
 
-    const surroundedLine = turf.buffer(line, arrowSize / 3, { units: "meters", steps: 4 });
+    const surroundedLine = turf.buffer(line, arrowSize / 3, { units: "meters", steps: BUFFER_STEPS });
 
     const arrowHead = turf.polygon([
       [
@@ -427,8 +454,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     return turf.union(turf.featureCollection([surroundedLine, arrowHead])).geometry;
   }
 
-  function updateSelectedFeatureGeometry(newGeometry) {
-    const selection = wmeSdk.Editing.getSelection();
+  async function updateSelectedFeatureGeometry(newGeometry, selection) {
     if (!selection) {
       console.warn('updateSelectedFeatureGeometry has been called without active selection');
       return false;
@@ -440,110 +466,131 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
     // Remove holes for school zones and venues (requested by Waze HQ for tile build compatibility)
     const shouldRemoveHoles = selection.objectType === 'permanentHazard' || selection.objectType === 'venue';
-    if (shouldRemoveHoles) newGeometry = removeHolesFromGeometry(newGeometry);
+    const targetGeometry = shouldRemoveHoles ? removeHolesFromGeometry(newGeometry) : newGeometry;
 
     switch (selection.objectType) {
       case 'mapComment':
-        wmeSdk.DataModel.MapComments.updateMapComment({
-          mapCommentId: selection.ids[0].toString(), // TODO: There is a bug currently with the SDK causing the update to fail due to type mismatch
-          geometry: newGeometry,
+        // Live WME returns numeric IDs for unsaved comments, while updateComment requires a string.
+        await wmeSdk.DataModel.MapComments.updateComment({
+          mapCommentId: String(selection.ids[0]),
+          geometry: targetGeometry,
         });
-        break;
+        return true;
       case 'permanentHazard':
-        updatePermanentHazard(selection.ids[0], { geometry: newGeometry });
-        break;
+        return updatePermanentHazard(selection.ids[0], { geometry: targetGeometry });
       case 'venue':
-        wmeSdk.DataModel.Venues.updateVenue({
-          venueId: selection.ids[0].toString(),
-          geometry: newGeometry,
+        await wmeSdk.DataModel.Venues.updateVenue({
+          venueId: String(selection.ids[0]),
+          geometry: targetGeometry,
         });
-        break;
+        return true;
       default:
         console.error('updateSelectedFeatureGeometry has been called but the selected feature is not supported: ' + selection.objectType);
         return false;
     }
-
-    return true;
   }
 
-  function getGeometryOfSelection() {
-    const selection = wmeSdk.Editing.getSelection();
-    if (!selection) return null;
+  async function getSelectedFeatureGeometry(selection) {
+    if (!selection) {
+      return null;
+    }
 
     if (selection.ids.length > 1) {
-      console.warn('getGeometryOfSelection has been called with multiple selected objects, only the first one will be returned');
+      console.warn('getSelectedFeatureGeometry has been called with multiple selected objects, only the first one will be returned');
     }
 
     switch (selection.objectType) {
-      case 'mapComment':
-        return wmeSdk.DataModel.MapComments.getById({ mapCommentId: selection.ids[0].toString() }).geometry;  // TODO: There is a bug currently with the SDK causing the update to fail due to type mismatch
-      case 'permanentHazard':
-        return getPermanentHazard(selection.ids[0]).geometry;
+      case 'mapComment': {
+        const mapComment = await wmeSdk.DataModel.MapComments.getById({
+          mapCommentId: String(selection.ids[0]),
+        });
+        return mapComment?.geometry ?? null;
+      }
+      case 'permanentHazard': {
+        const hazard = await wmeSdk.DataModel.PermanentHazards.getById({
+          hazardId: selection.ids[0],
+        });
+        return hazard?.geometry ?? null;
+      }
       default:
-        console.warn('getGeometryOfSelection has been called but the selected feature is not supported: ' + selection.objectType);
+        console.warn('getSelectedFeatureGeometry has been called but the selected feature is not supported: ' + selection.objectType);
         return null;
     }
   }
 
-  function applyShapeToSelectedFeature(shapePoints) {
-    const geometryCentroid = turf.centroid(getGeometryOfSelection()).geometry;
-    const openLayersCentroid = W.userscripts.toOLGeometry(geometryCentroid);
-    updateSelectedFeatureGeometry(getShapeWKT(shapePoints, openLayersCentroid));
+  async function applyShapeToSelectedFeature(shapePoints) {
+    const selection = await wmeSdk.Editing.getSelection();
+    if (!selection) {
+      return;
+    }
+    const geometry = await getSelectedFeatureGeometry(selection);
+    if (!geometry) {
+      return;
+    }
+    const mercatorCenter = turf.toMercator(turf.centroid(geometry).geometry).coordinates;
+    await updateSelectedFeatureGeometry(buildShapePolygon(shapePoints, mercatorCenter), selection);
   }
 
   function createLCamera() {
-    applyShapeToSelectedFeature(CameraLeftPoints);
+    return applyShapeToSelectedFeature(CameraLeftPoints);
   }
   function createUCamera() {
-    applyShapeToSelectedFeature(CameraUpPoints);
+    return applyShapeToSelectedFeature(CameraUpPoints);
   }
   function createRCamera() {
-    applyShapeToSelectedFeature(CameraRightPoints);
+    return applyShapeToSelectedFeature(CameraRightPoints);
   }
   function createDCamera() {
-    applyShapeToSelectedFeature(CameraDownPoints);
+    return applyShapeToSelectedFeature(CameraDownPoints);
   }
 
   function createLArrow() {
-    applyShapeToSelectedFeature(ArrowLeftPoints);
+    return applyShapeToSelectedFeature(ArrowLeftPoints);
   }
   function createSArrow() {
-    applyShapeToSelectedFeature(ArrowStraightPoints);
+    return applyShapeToSelectedFeature(ArrowStraightPoints);
   }
   function createRArrow() {
-    applyShapeToSelectedFeature(ArrowRightPoints);
+    return applyShapeToSelectedFeature(ArrowRightPoints);
+  }
+  async function drawLineGeometry() {
+    let drawnLine;
+    try {
+      drawnLine = await wmeSdk.Map.drawLine();
+    } catch {
+      return null; // User cancelled the drawing
+    }
+    const lineGeometry = drawnLine?.geometry ?? drawnLine;
+    if (!lineGeometry?.coordinates || lineGeometry.coordinates.length < 2) {
+      return null;
+    }
+    return lineGeometry;
   }
   async function createCustomArrow() {
-    const drawnLine = await wmeSdk.Map.drawLine();
-    const curvedLine = turf.bezierSpline(drawnLine, { sharpness: 0.1 }).geometry;
-    const arrowGeometry = convertLineToArrow(curvedLine);
-    updateSelectedFeatureGeometry(arrowGeometry);
-  }
-
-  function getShapeWKT(points, center) {
-    if (!center) {
-      if (!WazeWrap.hasMapCommentSelected()) throw new Error("No map comment selected and no center provided");
-      const mapComment = WazeWrap.getSelectedDataModelObjects()[0];
-      center = mapComment.getOLGeometry().getCentroid();
-    }
-
-    let wktText = "POLYGON((";
-    for (let i = 0; i < points.length; i++) {
-      wktText += `${center.x + points[i][0]} ${center.y + points[i][1]},`;
-    }
-    wktText = wktText.slice(0, -1);
-    wktText += "))";
-    return W.userscripts.toGeoJSONGeometry(OpenLayers.Geometry.fromWKT(wktText));
-  }
-
-  function WMEMapCommentGeometry_bootstrap() {
-    var wazeapi = W || window.W;
-    if (!wazeapi || !wazeapi.map || !WazeWrap.Interface) {
-      setTimeout(WMEMapCommentGeometry_bootstrap, 1000);
+    const selection = await wmeSdk.Editing.getSelection();
+    if (!selection) {
       return;
     }
+    const lineGeometry = await drawLineGeometry();
+    if (!lineGeometry) {
+      return;
+    }
+    let arrowLine = lineGeometry;
+    if (lineGeometry.coordinates.length > 2) {
+      const curvedLine = turf.bezierSpline(lineGeometry, { sharpness: 0.1 }).geometry;
+      arrowLine = turf.simplify(curvedLine, SIMPLIFY_OPTIONS);
+    }
+    const arrowGeometry = turf.simplify(convertLineToArrow(arrowLine), SIMPLIFY_OPTIONS);
+    await updateSelectedFeatureGeometry(arrowGeometry, selection);
+  }
 
-    WMEMapCommentGeometry_init();
+  function buildShapePolygon(points, [centerX, centerY]) {
+    const ring = points.map(([dx, dy]) => [centerX + dx, centerY + dy]);
+    ring.push([...ring[0]]);
+    return turf.toWgs84({
+      type: "Polygon",
+      coordinates: [ring],
+    });
   }
 
   function createSnackbar(options) {
@@ -578,11 +625,19 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
     $('#map-message-container').append($snackbarContainer);
     return {
-      show: () => $snackbarContainer[0].showSnackbar(),
-      hide: () => $snackbarContainer[0].hideSnackbar(),
+      show: () => $snackbarContainer[0].showSnackbar?.(),
+      hide: () => $snackbarContainer[0].hideSnackbar?.(),
       remove: () => $snackbarContainer.remove(),
       button: $btn?.[0] || null,
     }
+  }
+
+  function showTemporarySnackbar(label) {
+    const snackbar = createSnackbar({ label });
+    snackbar.show();
+    setTimeout(() => {
+      snackbar.remove();
+    }, SNACKBAR_AUTO_REMOVE_MS);
   }
 
   function waitForEvent(element, eventName) {
@@ -591,97 +646,147 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     });
   }
 
-  function getPermanentHazard(permanentHazardId) {
-    const getters = {
-      'camera': () => wmeSdk.DataModel.PermanentHazards.getCameraById({ cameraId: permanentHazardId }),
-      'schoolZone': () => wmeSdk.DataModel.PermanentHazards.getSchoolZoneById({ schoolZoneId: permanentHazardId }),
-    };
-
-    const values = Object.entries(getters).map(([subtype, getter]) => {
-      return [subtype, getter()];
-    }).filter(([, value]) => !!value);
-
-    if (values.length > 0) {
-      console.warn('ambiguous result found in getPermanentHazard, returning the first one');
-    }
-
-    const [type, permanentHazard] = values[0];
+  function waitForSelectionChange() {
+    let unbind = null;
+    const promise = new Promise((resolve) => {
+      unbind = wmeSdk.Events.on({
+        eventName: "wme-selection-changed",
+        eventHandler: () => {
+          unbind?.();
+          unbind = null;
+          resolve();
+        },
+      });
+    });
     return {
-      type,
-      permanentHazard,
+      promise,
+      cancel: () => {
+        unbind?.();
+        unbind = null;
+      },
     };
   }
 
-  function updatePermanentHazard(permanentHazardId, args) {
-    const { type } = getPermanentHazard(permanentHazardId);
-
-    switch (type) {
-      case 'schoolZone':
-        wmeSdk.DataModel.PermanentHazards.updateSchoolZone({
-          schoolZoneId: permanentHazardId,
-          ...args,
-        });
-        break;
-      default:
-        console.error('updatePermanentHazard has been called but the given permanent hazard is not supported: ' + type);
-        break;  
+  async function runAsync(actionLabel, fn) {
+    try {
+      await fn();
+    } catch (error) {
+      console.error(`${SCRIPT_NAME}: Failed to ${actionLabel}.`, error);
     }
+  }
+
+  function bindButtonAction($button, actionLabel, fn) {
+    $button.click((e) => {
+      const button = e.currentTarget;
+      button.blur();
+      if (button.disabled) {
+        return;
+      }
+      button.disabled = true;
+      void runAsync(actionLabel, async () => {
+        try {
+          await fn();
+        } finally {
+          button.disabled = false;
+        }
+      });
+    });
+  }
+
+  function hasSchoolZoneWriteMethods() {
+    return (
+      typeof wmeSdk?.DataModel?.PermanentHazards?.addSchoolZone === "function" &&
+      typeof wmeSdk?.DataModel?.PermanentHazards?.updateSchoolZone === "function"
+    );
+  }
+
+  async function initSchoolZoneWriteSupport() {
+    try {
+      await initWmeSdkPlus(wmeSdk, { hooks: ["DataModel.PermanentHazards"] });
+      return hasSchoolZoneWriteMethods();
+    } catch (error) {
+      console.warn(`${SCRIPT_NAME}: WME SDK+ school zone support failed to initialize.`, error);
+      return false;
+    } finally {
+      sdkPlusInitPromise = null;
+    }
+  }
+
+  async function ensureSchoolZoneWriteSupport() {
+    if (hasSchoolZoneWriteMethods()) {
+      return true;
+    }
+    if (!sdkPlusInitPromise) {
+      sdkPlusInitPromise = initSchoolZoneWriteSupport();
+    }
+    return sdkPlusInitPromise;
+  }
+
+  async function updatePermanentHazard(permanentHazardId, args) {
+    const hazard = await wmeSdk.DataModel.PermanentHazards.getById({
+      hazardId: permanentHazardId,
+    });
+    if (!hazard) {
+      console.error(`${SCRIPT_NAME}: Permanent hazard ${permanentHazardId} was not found.`);
+      return false;
+    }
+
+    if (hazard.type !== 'SCHOOL_ZONE') {
+      console.error('updatePermanentHazard has been called but the given permanent hazard is not supported: ' + hazard.type);
+      return false;
+    }
+
+    if (!(await ensureSchoolZoneWriteSupport())) {
+      console.error(`${SCRIPT_NAME}: WME SDK+ school zone update support is unavailable.`);
+      return false;
+    }
+
+    await wmeSdk.DataModel.PermanentHazards.updateSchoolZone({
+      schoolZoneId: permanentHazardId,
+      ...args,
+    });
+    return true;
   }
 
   /**
    * Finds the name of the school venue closest to the center of the given geometry.
    * Used to automatically name newly created school zones.
-   * @param geometry The GeoJSON geometry (Polygon) of the school zone being created.
+   * @param geometry The GeoJSON geometry (Polygon or MultiPolygon) of the school zone being created.
    * @returns The nearest school's name, or an empty string if none is found.
    */
-  function getNearestSchoolName(geometry) {
+  async function getNearestSchoolName(geometry) {
+    if (!geometry?.type || !geometry.coordinates?.length) {
+      return '';
+    }
+
     try {
-      const allVenues = wmeSdk.DataModel.Venues.getAll();
+      const allVenues = await wmeSdk.DataModel.Venues.getAll();
       const schools = allVenues.filter((venue) =>
-        venue.categories &&
-        venue.categories.some((category) => category === 'SCHOOL' || category === 'COLLEGE_UNIVERSITY')
+        venue.categories?.some((category) => category === 'SCHOOL' || category === 'COLLEGE_UNIVERSITY')
       );
 
-      if (schools.length === 0 || !geometry?.coordinates?.[0]) return '';
+      if (schools.length === 0) {
+        return '';
+      }
 
-      const coords = geometry.coordinates[0];
-      const sum = coords.slice(0, -1).reduce(
-        (acc, [lon, lat]) => ({ lon: acc.lon + lon, lat: acc.lat + lat }),
-        { lon: 0, lat: 0 }
-      );
-      const count = coords.length - 1;
-      const centerLon = sum.lon / count;
-      const centerLat = sum.lat / count;
-
+      const [centerLon, centerLat] = turf.centroid(geometry).geometry.coordinates;
+      const cosLat = Math.cos(centerLat * DEG_TO_RAD);
       let nearestSchool = null;
-      let minDistance = Infinity;
+      let minDistanceSq = Infinity;
 
-      schools.forEach((school) => {
-        let schoolLon, schoolLat;
-        if (school.geometry.type === 'Point') {
-          [schoolLon, schoolLat] = school.geometry.coordinates;
-        } else if (school.geometry.type === 'Polygon' && school.geometry.coordinates[0]) {
-          const sc = school.geometry.coordinates[0];
-          const scSum = sc.slice(0, -1).reduce(
-            (acc, [lon, lat]) => ({ lon: acc.lon + lon, lat: acc.lat + lat }),
-            { lon: 0, lat: 0 }
-          );
-          const scCount = sc.length - 1;
-          schoolLon = scSum.lon / scCount;
-          schoolLat = scSum.lat / scCount;
+      for (const school of schools) {
+        const [schoolLon, schoolLat] = turf.centroid(school.geometry).geometry.coordinates;
+        const deltaLon = (schoolLon - centerLon) * cosLat;
+        const deltaLat = schoolLat - centerLat;
+        const distanceSq = deltaLon * deltaLon + deltaLat * deltaLat;
+        if (distanceSq < minDistanceSq) {
+          minDistanceSq = distanceSq;
+          nearestSchool = school;
         }
+      }
 
-        if (schoolLon !== undefined && schoolLat !== undefined) {
-          const distance = Math.sqrt(Math.pow(schoolLon - centerLon, 2) + Math.pow(schoolLat - centerLat, 2));
-          if (distance < minDistance) {
-            minDistance = distance;
-            nearestSchool = school;
-          }
-        }
-      });
-
-      if (nearestSchool?.name?.trim()) {
-        const schoolName = nearestSchool.name.trim();
+      const schoolName = nearestSchool?.name?.trim();
+      if (schoolName) {
         console.log(`Found nearby school: ${schoolName}`);
         return schoolName;
       }
@@ -692,24 +797,179 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     return '';
   }
 
-  function WMEMapCommentGeometry_init() {
-    try {
-      let updateMonitor = new WazeWrap.Alerts.ScriptUpdateMonitor(
-        SCRIPT_NAME,
-        SCRIPT_VERSION,
-        "https://raw.githubusercontent.com/YULWaze/WME-MapCommentGeometry/main/WME%20MapCommentGeometry.user.js",
-        GM_xmlhttpRequest
-      );
-      updateMonitor.start();
-    } catch (ex) {
-      // Report, but don't stop if ScriptUpdateMonitor fails.
-      console.log(ex.message);
+  async function createSchoolZoneFeature(geometry) {
+    if (!(await ensureSchoolZoneWriteSupport())) {
+      showTemporarySnackbar("Unable to create a school zone right now");
+      return null;
+    }
+    return {
+      type: 'permanentHazard',
+      id: await wmeSdk.DataModel.PermanentHazards.addSchoolZone({
+        geometry,
+        name: await getNearestSchoolName(geometry),
+      }),
+    };
+  }
+
+  function ensureMetricUnits(value, isImperial) {
+    if (!value) {
+      return null;
     }
 
-    var langText;
+    if (!isImperial) {
+      return value;
+    }
 
-    function addWMESelectSegmentbutton() {
-      if (!wmeSdk.Editing.getSelection()) return;
+    const conversionFactor = 0.3048; // 1 foot = 0.3048 meters
+    return Math.round(value * conversionFactor);
+  }
+
+  function buildSegmentChains(segments) {
+    const connectedByNodeId = new Map();
+    const linkNode = (nodeId, segment) => {
+      if (nodeId === null || nodeId === undefined) {
+        return;
+      }
+      const connected = connectedByNodeId.get(nodeId);
+      if (connected) {
+        connected.push(segment);
+      } else {
+        connectedByNodeId.set(nodeId, [segment]);
+      }
+    };
+
+    for (const segment of segments) {
+      linkNode(segment.fromNodeId, segment);
+      linkNode(segment.toNodeId, segment);
+    }
+
+    const getDegree = (nodeId) => connectedByNodeId.get(nodeId)?.length ?? 0;
+
+    const visited = new Set();
+    const chains = [];
+
+    const walkChain = (startSegment, startNodeId) => {
+      visited.add(startSegment.id);
+      const coordinates = [...startSegment.geometry.coordinates];
+      let endNodeId = startSegment.toNodeId;
+      if (startSegment.fromNodeId !== startNodeId) {
+        coordinates.reverse();
+        endNodeId = startSegment.fromNodeId;
+      }
+
+      while (getDegree(endNodeId) === 2) {
+        const nextSegment = connectedByNodeId
+          .get(endNodeId)
+          .find((candidate) => !visited.has(candidate.id));
+        if (!nextSegment) {
+          break;
+        }
+        visited.add(nextSegment.id);
+        const nextCoords = [...nextSegment.geometry.coordinates];
+        if (nextSegment.fromNodeId === endNodeId) {
+          endNodeId = nextSegment.toNodeId;
+        } else {
+          nextCoords.reverse();
+          endNodeId = nextSegment.fromNodeId;
+        }
+        coordinates.pop();
+        coordinates.push(...nextCoords);
+      }
+
+      chains.push({
+        lineString: {
+          type: "LineString",
+          coordinates,
+        },
+        trimStart: getDegree(startNodeId) <= 1,
+        trimEnd: getDegree(endNodeId) <= 1,
+      });
+    };
+
+    for (const segment of segments) {
+      if (visited.has(segment.id)) {
+        continue;
+      }
+      if (getDegree(segment.fromNodeId) !== 2) {
+        walkChain(segment, segment.fromNodeId);
+      } else if (getDegree(segment.toNodeId) !== 2) {
+        walkChain(segment, segment.toNodeId);
+      }
+    }
+
+    for (const segment of segments) {
+      if (!visited.has(segment.id)) {
+        walkChain(segment, segment.fromNodeId);
+      }
+    }
+
+    return chains;
+  }
+
+  function getGeometryForLineChains(chains, options) {
+    const bufferedFeatures = chains.map((chain) => {
+      let targetLine = chain.lineString;
+      if (options.strictBoundary && (chain.trimStart || chain.trimEnd)) {
+        const totalLength = turf.length(targetLine, { units: 'meters' });
+        const inset = options.width / 2 + 1; // spare an extra meter
+        const startTrim = chain.trimStart ? inset : 0;
+        const endTrim = chain.trimEnd ? inset : 0;
+        if (totalLength > startTrim + endTrim) {
+          targetLine = turf.lineSliceAlong(
+            targetLine,
+            startTrim,
+            totalLength - endTrim,
+            { units: 'meters' },
+          );
+        }
+      }
+
+      return turf.buffer(targetLine, options.width / 2, {
+        units: 'meters',
+        steps: BUFFER_STEPS,
+      });
+    });
+
+    let mergedFeature = bufferedFeatures[0];
+    if (bufferedFeatures.length > 1) {
+      mergedFeature = turf.union(turf.featureCollection(bufferedFeatures));
+      if (!mergedFeature?.geometry || mergedFeature.geometry.type !== 'Polygon') {
+        showTemporarySnackbar("Selected roads must be connected or close enough to form one area");
+        return null;
+      }
+    }
+
+    if (!mergedFeature?.geometry) {
+      return null;
+    }
+
+    let geometry = mergedFeature.geometry;
+    if (options.removeHoles) {
+      geometry = removeHolesFromGeometry(geometry);
+    }
+
+    return turf.simplify(geometry, SIMPLIFY_OPTIONS);
+  }
+
+  async function init() {
+    var langText;
+    let cancelPendingUseExisting = null;
+
+    async function finishFeatureCreation(featureType, newFeature) {
+      await ensureFeatureLayerVisible(featureType);
+      cancelPendingUseExisting?.();
+      await wmeSdk.Editing.setSelection({
+        selection: {
+          ids: [newFeature.id],
+          objectType: newFeature.type,
+        },
+      });
+    }
+
+    async function addControlsToSegmentEditPanel() {
+      if (!(await hasSelectedFeatures("segment"))) {
+        return;
+      }
       if (document.getElementById("MapCommentGeo") !== null) {
         console.warn("An existing block of the script's controls is found. Exiting early to avoid duplicate controls");
         return; // duplicate avoidance
@@ -768,17 +1028,17 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         const $createBtn = $(
           `<wz-button style="--space-button-text: 100%;" size="sm" color="text">Create ${getFeatureHumanReadableName(featureType)}</wz-button>`
         );
-        $createBtn.click((e) => e.target.blur()); // Prevent focus on the button
-        $createBtn.click(() => {
-          const geometry = getGeometryOfSelection(geometryOptions);
-          const newFeature = addNewFeature(geometry);
-          ensureFeatureLayerVisible(featureType);
-          wmeSdk.Editing.setSelection({
-            selection: {
-              ids: [newFeature.id],
-              objectType: newFeature.type,
-            },
-          });
+        bindButtonAction($createBtn, `create ${featureType}`, async () => {
+          cancelPendingUseExisting?.();
+          const geometry = await getGeometryForSelectedSegments(geometryOptions);
+          if (!geometry) {
+            return;
+          }
+          const newFeature = await addNewFeature(geometry);
+          if (!newFeature) {
+            return;
+          }
+          await finishFeatureCreation(featureType, newFeature);
         });
 
         return $createBtn;
@@ -788,20 +1048,16 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       // Add dropdown for comment width
       const selCommentWidth = $('<wz-select id="CommentWidth" style="flex: 1" />');
       selCommentWidth.append($('<wz-option value="SEG_WIDTH">Infer</wz-option>'));
-//      selCommentWidth.append($('<wz-option value="5">5 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="10">10 m</wz-option>'));
-//      selCommentWidth.append($('<wz-option value="15">15 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="20">20 m</wz-option>'));
-//      selCommentWidth.append($('<wz-option value="25">25 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="30">30 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="40">40 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="50">50 m</wz-option>'));
-      selCommentWidth.append($('<wz-option value="100">100 m</wz-option>'));
+      for (const widthOption of COMMENT_WIDTH_OPTIONS) {
+        selCommentWidth.append($(`<wz-option value="${widthOption}">${widthOption} m</wz-option>`));
+      }
       const widthToSelect = getLastCommentWidth(NaN);
-      selCommentWidth.attr("value", isNaN(widthToSelect) ? "SEG_WIDTH" : widthToSelect);
-      const selCommentWidthStyles = new CSSStyleSheet();
-      selCommentWidthStyles.replaceSync(".wz-select { min-width: initial !important }");
-      selCommentWidth[0].shadowRoot.adoptedStyleSheets.push(selCommentWidthStyles);
+      selCommentWidth.attr("value", Number.isNaN(widthToSelect) ? "SEG_WIDTH" : String(widthToSelect));
+      if (selCommentWidth[0].shadowRoot?.adoptedStyleSheets) {
+        const selCommentWidthStyles = new CSSStyleSheet();
+        selCommentWidthStyles.replaceSync(".wz-select { min-width: initial !important }");
+        selCommentWidth[0].shadowRoot.adoptedStyleSheets.push(selCommentWidthStyles);
+      }
 
       // Add MapCommentGeo section
       const rootContainer = $('<div id="MapCommentGeo" />');
@@ -816,129 +1072,138 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
           idExistingMapComment
         )}</wz-button>`
       );
-      $useBtn.click((e) => e.target.blur()); // Prevent focus on the button
-      $useBtn.click(async (e) => {
-        e.target.blur();
-        e.target.disabled = true;
-        const snackbar = createSnackbar({
-          label: `Select an existing object to update its geometry`,
-          closeAutomatically: false,
-          showCloseButton: false,
-          button: {
-            label: 'Cancel',
-          }
-        });
-        snackbar.show();
-
-        // Once the user selects an object, we'll no longer have access to the currently selected features
-        // And to the edit panel improvements we've added, so we need to "cache" the geometry and width
-        const segmentsLineString = getSelectedSegmentsMergedLineString();
-        const userSelectedWidth = getUserSelectedWidth();
-
+      bindButtonAction($useBtn, "update existing feature", async () => {
+        cancelPendingUseExisting?.();
+        let snackbar = null;
+        let pendingSelection = null;
+        let cancelled = false;
+        const cancelCurrent = () => {
+          cancelled = true;
+          pendingSelection?.cancel();
+          snackbar?.button?.click();
+        };
+        cancelPendingUseExisting = cancelCurrent;
         try {
+          // Once the user selects an object, we'll no longer have access to the currently selected features
+          // And to the edit panel improvements we've added, so we need to "cache" the geometry and width
+          const captured = await getSelectedSegmentsAndWidth();
+          if (!captured || cancelled) {
+            return;
+          }
+
+          snackbar = createSnackbar({
+            label: `Select an existing object to update its geometry`,
+            closeAutomatically: false,
+            showCloseButton: false,
+            button: {
+              label: 'Cancel',
+            }
+          });
+          pendingSelection = waitForSelectionChange();
+          snackbar.show();
+
           await Promise.race([
-            wmeSdk.Events.once({
-              eventName: "wme-selection-changed",
-            }),
+            pendingSelection.promise,
             waitForEvent(snackbar.button, 'click').then(() => {
               throw new Error('CANCELLED');
             }),
           ]);
+          snackbar.remove();
+          snackbar = null;
 
-          const selection = wmeSdk.Editing.getSelection();
-          if (!selection) return;
+          if (cancelled) {
+            return;
+          }
 
-        const selectionGeometry = getGeometryForLineString(segmentsLineString, {
-          width: userSelectedWidth,
-          ...getFeatureGeometryOptions(selection.objectType)
-        });
-        const isUpdated = updateSelectedFeatureGeometry(selectionGeometry);
+          const selection = await wmeSdk.Editing.getSelection();
+          if (!selection) {
+            return;
+          }
+
+          const selectionGeometry = getGeometryForLineChains(captured.chains, {
+            width: captured.width,
+            ...getFeatureGeometryOptions(selection.objectType)
+          });
+          if (!selectionGeometry) {
+            return;
+          }
+          const isUpdated = await updateSelectedFeatureGeometry(selectionGeometry, selection);
           if (!isUpdated) {
-            const snackbar = createSnackbar({
-              label: `Unable to update the ${getFeatureHumanReadableName(selection.objectType)}`,
-            });
-            snackbar.show();
-            setTimeout(() => {
-              snackbar.remove();
-            }, 5000);
+            showTemporarySnackbar(`Unable to update the ${getFeatureHumanReadableName(selection.objectType)}`);
           }
         } catch (e) {
-          if (!(e instanceof Error)) throw e;
-          if (e.message !== 'CANCELLED') throw e;
+          if (!(e instanceof Error) || e.message !== 'CANCELLED') {
+            throw e;
+          }
         } finally {
-          e.target.disabled = false;
-          snackbar.remove();
+          if (cancelPendingUseExisting === cancelCurrent) {
+            cancelPendingUseExisting = null;
+          }
+          pendingSelection?.cancel();
+          snackbar?.remove();
         }
       });
       // Create a school zone by drawing a line on the map, instead of using the whole selected segment
       const createSchoolZoneFromLineButton = $(
         '<wz-button style="--space-button-text: 100%;" size="sm" color="text">Create schoolzone using drawline</wz-button>'
       );
-      createSchoolZoneFromLineButton.click((e) => e.target.blur()); // Prevent focus on the button
-      createSchoolZoneFromLineButton.click(async () => {
-        // Capture the width before drawing, while the segment is still selected
-        const width = getUserSelectedWidth() || DefaultCommentWidth;
-
-        let drawnLine;
-        try {
-          drawnLine = await wmeSdk.Map.drawLine();
-        } catch (e) {
-          return; // User cancelled the drawing
+      bindButtonAction(createSchoolZoneFromLineButton, "create school zone from drawn line", async () => {
+        cancelPendingUseExisting?.();
+        if (!(await ensureSchoolZoneWriteSupport())) {
+          showTemporarySnackbar("Unable to create a school zone right now");
+          return;
         }
-        const lineGeometry = drawnLine.geometry || drawnLine;
+
+        // Capture the width before drawing, while the segment is still selected
+        const width = (await getUserSelectedWidth()) || DefaultCommentWidth;
+        const lineGeometry = await drawLineGeometry();
+        if (!lineGeometry) {
+          return;
+        }
 
         // Buffer the drawn line into a polygon covering the road
-        const geometry = getGeometryForLineString(lineGeometry, {
-          width,
-          strictBoundary: false,
-          removeHoles: true,
-        });
-
-        const schoolZoneId = wmeSdk.DataModel.PermanentHazards.addSchoolZone({
-          geometry,
-          name: getNearestSchoolName(geometry),
-          //speedLimit: 20,
-        });
-
-        ensureFeatureLayerVisible('permanentHazard.schoolZone');
-
-        wmeSdk.Editing.setSelection({
-          selection: {
-            ids: [schoolZoneId],
-            objectType: 'permanentHazard',
+        const geometry = getGeometryForLineChains(
+          [{ lineString: lineGeometry, trimStart: true, trimEnd: true }],
+          {
+            width,
+            strictBoundary: false,
+            removeHoles: true,
           },
-        });
+        );
+        if (!geometry) {
+          return;
+        }
+
+        const newFeature = await createSchoolZoneFeature(geometry);
+        if (!newFeature) {
+          return;
+        }
+        await finishFeatureCreation('permanentHazard.schoolZone', newFeature);
       });
 
       mapNoteWidthControls.append(
         $useBtn,
-        createNewFeatureButton('mapComment', (geometry) => {
+        createNewFeatureButton('mapComment', async (geometry) => {
+          const mapComment = await wmeSdk.DataModel.MapComments.addComment({
+            subject: '',
+            geometry,
+          });
           return {
             type: 'mapComment',
-            id: wmeSdk.DataModel.MapComments.addMapComment({
-              geometry,
-            }).toString(),
-          }
+            id: String(mapComment.id),
+          };
         }, getFeatureGeometryOptions('mapComment')),
-        createNewFeatureButton('venue', (geometry) => {
+        createNewFeatureButton('venue', async (geometry) => {
+          const venueId = await wmeSdk.DataModel.Venues.addVenue({
+            category: 'OTHER',
+            geometry,
+          });
           return {
             type: 'venue',
-            id: wmeSdk.DataModel.Venues.addVenue({
-              category: 'OTHER',
-              geometry,
-            }).toString(),
-          }
+            id: String(venueId),
+          };
         }, getFeatureGeometryOptions('venue')),
-        createNewFeatureButton('permanentHazard.schoolZone', (geometry) => {
-          return {
-            type: 'permanentHazard',
-            id: wmeSdk.DataModel.PermanentHazards.addSchoolZone({
-              geometry,
-              name: getNearestSchoolName(geometry),
-              //speedLimit: 20,
-            }),
-          }
-        }, getFeatureGeometryOptions('permanentHazard.schoolZone')),
+        createNewFeatureButton('permanentHazard.schoolZone', createSchoolZoneFeature, getFeatureGeometryOptions('permanentHazard.schoolZone')),
         createSchoolZoneFromLineButton,
       );
 
@@ -951,190 +1216,92 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       }
       targetPanel.append(rootContainer);
 
-      WazeWrap.Interface.ShowScriptUpdate(SCRIPT_NAME, SCRIPT_VERSION, UPDATE_NOTES, "");
-
       console.log("WME MapCommentGeometry");
     }
 
-    function getSegmentsPath(segmentIds, getSegment, getConnectedSegments) {
-      const visitedSegments = new Set();
-      const forwardResult = [],
-        backwardResult = [];
+    async function getWidthOfSegments(segments) {
+      const [userSettings, addresses] = await Promise.all([
+        wmeSdk.Settings.getUserSettings(),
+        Promise.all(
+          segments.map((segment) =>
+            wmeSdk.DataModel.Segments.getAddress({ segmentId: segment.id }).catch(() => null)
+          )
+        ),
+      ]);
+      const isImperial = Boolean(userSettings?.isImperial);
 
-      // Convert segmentIds to a Set for quick lookup
-      const validSegmentIds = new Set(segmentIds);
+      const widths = segments.map((segment, index) => {
+        const segmentAddress = addresses[index];
+        const defaultLaneWidth = (
+          segmentAddress?.country?.defaultLaneWidthPerRoadType?.[segment.roadType]
+          ?? 330
+        ) / 100;
 
-      // Start traversal from the first segment in the list
-      const initialSegmentId = segmentIds[0];
-      const { fromNodeId, toNodeId } = getSegment(initialSegmentId);
+        const averageNumberOfLanes =
+          ((segment.fromLanesInfo?.numberOfLanes || 1) + (segment.toLanesInfo?.numberOfLanes || 1)) / 2;
+        const averageLaneWidth =
+          ((ensureMetricUnits(segment.fromLanesInfo?.laneWidth, isImperial) || defaultLaneWidth) +
+            (ensureMetricUnits(segment.toLanesInfo?.laneWidth, isImperial) || defaultLaneWidth)) /
+          2;
+        return averageLaneWidth * averageNumberOfLanes;
+      });
 
-      // Queues for forward and backward traversal
-      const forwardQueue = [];
-      const backwardQueue = [];
-
-      const addToQueue = (queue, nextNodeId) => {
-        const connectedSegments = getConnectedSegments(nextNodeId);
-        for (const connectedSegment of connectedSegments) {
-          if (!validSegmentIds.has(connectedSegment) || visitedSegments.has(connectedSegment)) continue;
-          queue.push({ segmentId: connectedSegment, currentNodeId: nextNodeId });
-        }
-      };
-
-      forwardResult.push({ segmentId: initialSegmentId, direction: "fwd" });
-      visitedSegments.add(initialSegmentId);
-      addToQueue(forwardQueue, toNodeId);
-      addToQueue(backwardQueue, fromNodeId);
-
-      while (forwardQueue.length > 0) {
-        const { segmentId, currentNodeId } = forwardQueue.shift();
-
-        if (visitedSegments.has(segmentId)) continue;
-        visitedSegments.add(segmentId);
-
-        // Query segment details
-        const { fromNodeId, toNodeId } = getSegment(segmentId);
-
-        // Determine the segment's direction
-        const direction = currentNodeId === fromNodeId ? "fwd" : "rev";
-        forwardResult.push({ segmentId, direction });
-
-        // Get the next node to traverse
-        const nextNodeId = direction === "fwd" ? toNodeId : fromNodeId;
-        addToQueue(forwardQueue, nextNodeId);
-      }
-
-      while (backwardQueue.length > 0) {
-        const { segmentId, currentNodeId } = backwardQueue.shift();
-
-        if (visitedSegments.has(segmentId)) continue;
-        visitedSegments.add(segmentId);
-
-        // Query segment details
-        const { fromNodeId, toNodeId } = getSegment(segmentId);
-
-        // Determine the segment's direction
-        const direction = currentNodeId === fromNodeId ? "rev" : "fwd";
-        backwardResult.push({ segmentId, direction });
-
-        // Get the next node to traverse
-        const nextNodeId = direction === "fwd" ? fromNodeId : toNodeId;
-        addToQueue(backwardQueue, nextNodeId);
-      }
-
-      return [...backwardResult.reverse(), ...forwardResult];
-    }
-
-    function mergeSegmentsGeometry(segmentIds) {
-      const segmentsPath = getSegmentsPath(
-        segmentIds,
-        (segmentId) => wmeSdk.DataModel.Segments.getById({ segmentId }),
-        (nodeId) => wmeSdk.DataModel.Nodes.getById({ nodeId }).connectedSegmentIds
-      );
-
-      const coordinates = segmentsPath.reduce((points, { segmentId, direction }) => {
-        const segment = wmeSdk.DataModel.Segments.getById({ segmentId });
-        const segmentGeometry = segment.geometry.coordinates;
-        if (direction === "rev") segmentGeometry.reverse();
-
-        // Remove the last point of the previous segment to avoid duplicate points
-        if (points.length > 0) points.pop();
-        return points.concat(segmentGeometry);
-      }, []);
-
-      return {
-        type: 'LineString',
-        coordinates,
-      };
-    }
-
-    function getGeometryForLineString(lineString, options) {
-      if (options.strictBoundary) {
-        lineString = turf.lineSliceAlong(
-          lineString,
-          options.width / 2 + 1, // spare an extra meter
-          turf.length(lineString, { units: 'meters' }) - options.width / 2 - 1, // spare an extra meter
-          { units: 'meters' },
-        );
-      }
-
-      let geometry = convertToLandmark(lineString, options.width);
-
-      // Remove holes from geometry if requested
-      if (options.removeHoles) {
-        geometry = removeHolesFromGeometry(geometry);
-      }
-
-      return geometry;
-    }
-
-    function ensureMetricUnits(value) {
-      if (!value) return null;
-
-      const userSettings = wmeSdk.Settings.getUserSettings();
-      if (userSettings && !userSettings.isImperial) return value;
-
-      const conversionFactor = 0.3048; // 1 foot = 0.3048 meters
-      return Math.round(value * conversionFactor);
-    }
-
-    function getSegmentWidth(segmentId) {
-      const segment = wmeSdk.DataModel.Segments.getById({ segmentId });
-      if (!segment) {
-        console.error(`Segment with ID ${segmentId} not found.`);
-        return null;
-      }
-
-      const segmentAddress = wmeSdk.DataModel.Segments.getAddress({ segmentId });
-      const defaultLaneWidth = (
-        segmentAddress.country.defaultLaneWidthPerRoadType?.[segment.roadType]
-        ?? 330
-      ) / 100;
-
-      const averageNumberOfLanes =
-        ((segment.fromLanesInfo?.numberOfLanes || 1) + (segment.toLanesInfo?.numberOfLanes || 1)) / 2;
-      const averageLaneWidth =
-        ((ensureMetricUnits(segment.fromLanesInfo?.laneWidth) || defaultLaneWidth) +
-          (ensureMetricUnits(segment.toLanesInfo?.laneWidth) || defaultLaneWidth)) /
-        2;
-      return averageLaneWidth * averageNumberOfLanes;
-    }
-
-    function getWidthOfSegments(segmentIds) {
-      const widths = segmentIds.map((segmentId) => getSegmentWidth(segmentId));
       const averageWidth = widths.reduce((sum, width) => sum + width, 0) / widths.length;
       return Math.round(averageWidth);
     }
 
-    function getSelectedSegmentsMergedLineString() {
-      const selection = wmeSdk.Editing.getSelection();
+    async function getSelectedSegments() {
+      const selection = await wmeSdk.Editing.getSelection();
       if (!selection || selection.objectType !== "segment") {
-        console.error('getSelectedSegmentsMergedLineString has been called without active segment selection');
+        console.error("No road selected!");
+        return [];
+      }
+
+      const fetched = await Promise.all(
+        selection.ids.map((segmentId) => wmeSdk.DataModel.Segments.getById({ segmentId }).catch(() => null))
+      );
+      return fetched.filter(Boolean);
+    }
+
+    async function getSelectedSegmentsAndWidth() {
+      const segments = await getSelectedSegments();
+      if (segments.length === 0) {
         return null;
       }
 
-      return mergeSegmentsGeometry(selection.ids);
+      const chains = buildSegmentChains(segments);
+      const width = await getUserSelectedWidth(segments);
+      if (!width) {
+        return null;
+      }
+      return { chains, width };
     }
 
-    function getGeometryOfSelection(options) {
-      if (!options.width || isNaN(options.width)) {
-        options.width = getUserSelectedWidth();
+    async function getGeometryForSelectedSegments(options) {
+      const captured = await getSelectedSegmentsAndWidth();
+      if (!captured) {
+        return null;
       }
 
-      console.log(`Comment width: ${options.width}`);      
-
-      return getGeometryForLineString(getSelectedSegmentsMergedLineString(), options);
+      console.log(`Comment width: ${captured.width}`);
+      return getGeometryForLineChains(captured.chains, {
+        ...options,
+        width: captured.width,
+      });
     }
 
-    function getUserSelectedWidth() {
+    async function getUserSelectedWidth(selectedSegments = null) {
       const selCommentWidth = document.getElementById("CommentWidth");
+      if (!selCommentWidth) {
+        return DefaultCommentWidth;
+      }
       if (selCommentWidth.value === "SEG_WIDTH") {
-        const selection = wmeSdk.Editing.getSelection();
-        if (!selection || selection.objectType !== "segment") {
-          console.error("No road selected!");
+        const segments = selectedSegments ?? (await getSelectedSegments());
+        if (segments.length === 0) {
           return null;
         }
 
-        const width = getWidthOfSegments(selection.ids);
+        const width = await getWidthOfSegments(segments);
         setlastCommentWidth(NaN);
         return width;
       } else {
@@ -1144,25 +1311,21 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       }
     }
 
-    /**
-     * Converts a GeoJSON geometry (usually a LineString) to a Landmark (Polygon) geometry.
-     * @param geometry The GeoJSON geometry to convert.
-     * @param width The width (in meters) of the landmark.
-     */
-    function convertToLandmark(geometry, width = TheCommentWidth) {
-      return turf.buffer(geometry, width / 2, { units: "meters" }).geometry;
-    }
-
     // 2013-06-09: Save current comment Width
     function setlastCommentWidth(CommentWidth) {
       if (typeof Storage !== "undefined") {
-        // 2013-06-09: Yes! localStorage and sessionStorage support!
-        if (!CommentWidth || isNaN(CommentWidth)) {
-          // We want to use the default comment width, which is based on the selected segment
-          // So we don't need to save it, and if we already have it in sessionStorage, we can remove it
-          sessionStorage.removeItem("CommentWidth");
+        try {
+          // 2013-06-09: Yes! localStorage and sessionStorage support!
+          if (!Number.isFinite(CommentWidth) || CommentWidth <= 0) {
+            // We want to use the default comment width, which is based on the selected segment
+            // So we don't need to save it, and if we already have it in sessionStorage, we can remove it
+            sessionStorage.removeItem("CommentWidth");
+            return;
+          }
+          sessionStorage.setItem("CommentWidth", String(CommentWidth));
+        } catch (error) {
+          console.warn(`${SCRIPT_NAME}: Failed to save comment width.`, error);
         }
-        sessionStorage.CommentWidth = Number(CommentWidth);
       } else {
         // Sorry! No web storage support..
         console.log("No web storage support");
@@ -1172,9 +1335,16 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     // 2013-06-09: Returns last saved comment width
     function getLastCommentWidth(CommentWidth) {
       if (typeof Storage !== "undefined") {
-        // 2013-06-09: Yes! localStorage and sessionStorage support!
-        if (sessionStorage.CommentWidth) return Number(sessionStorage.CommentWidth);
-        else return Number(CommentWidth); // Default comment width
+        try {
+          // 2013-06-09: Yes! localStorage and sessionStorage support!
+          const parsed = Number(sessionStorage.getItem("CommentWidth"));
+          if (COMMENT_WIDTH_OPTIONS.has(parsed)) {
+            return parsed;
+          }
+        } catch (error) {
+          console.warn(`${SCRIPT_NAME}: Failed to read comment width.`, error);
+        }
+        return Number(CommentWidth); // Default comment width
       } else {
         return Number(CommentWidth); // Default comment width
       }
@@ -1207,27 +1377,28 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
     intLanguageStrings();
 
-    const addFeatureEditorOpenedHandler = (featureType, handler) => {
-      wmeSdk.Events.on({
-        eventName: "wme-feature-editor-opened",
-        eventHandler: (e) => {
-          if (e.featureType !== featureType) return;
-          handler(e);
-        }
-      });
-    }
+    const editorHandlers = {
+      segment: addControlsToSegmentEditPanel,
+      mapComment: addControlsToMapCommentEditPanel,
+    };
 
-    addFeatureEditorOpenedHandler('segment', addWMESelectSegmentbutton);
-    addFeatureEditorOpenedHandler('mapComment', addControlsToMapCommentEditPanel);
-    switch (wmeSdk.Editing.getSelection()?.objectType) {
-      case "segment":
-        addWMESelectSegmentbutton();
-        break;
-      case "mapComment":
-        addControlsToMapCommentEditPanel();
-        break;
+    wmeSdk.Events.on({
+      eventName: "wme-feature-editor-opened",
+      eventHandler: (e) => {
+        const handler = editorHandlers[e.featureType];
+        if (!handler) {
+          return;
+        }
+        void runAsync(`open ${e.featureType} editor`, () => handler(e));
+      },
+    });
+
+    const initialSelection = await wmeSdk.Editing.getSelection();
+    const initialHandler = editorHandlers[initialSelection?.objectType];
+    if (initialHandler) {
+      await initialHandler();
     }
   }
 
-  WMEMapCommentGeometry_bootstrap();
+  await runAsync("initialize", init);
 })();
