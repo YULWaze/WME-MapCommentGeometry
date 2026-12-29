@@ -59,7 +59,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 */
 
 (async function () {
-  const UPDATE_NOTES = "Simplified custom arrow and road polygons<br>Changed how multi-segment polygons are created";
+  const UPDATE_NOTES = "Added ability to create map notes and places around junction nodes";
   const SCRIPT_NAME = GM_info.script.name;
   const SCRIPT_VERSION = GM_info.script.version;
   const idTitle = 0;
@@ -951,6 +951,30 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     return turf.simplify(geometry, SIMPLIFY_OPTIONS);
   }
 
+  function getGeometryForNode(node, width) {
+    return turf.buffer(node.geometry, width / 2, {
+      units: 'meters',
+      steps: BUFFER_STEPS,
+    })?.geometry ?? null;
+  }
+
+  async function getSegmentsByIds(segmentIds) {
+    const fetched = await Promise.all(
+      segmentIds.map((segmentId) => wmeSdk.DataModel.Segments.getById({ segmentId }).catch(() => null))
+    );
+    return fetched.filter(Boolean);
+  }
+
+  async function getSelectedNode() {
+    const selection = await wmeSdk.Editing.getSelection();
+    if (selection?.objectType !== "node" || selection.ids.length === 0) {
+      console.error("No node selected!");
+      return null;
+    }
+
+    return wmeSdk.DataModel.Nodes.getById({ nodeId: selection.ids[0] });
+  }
+
   async function init() {
     var langText;
     let cancelPendingUseExisting = null;
@@ -966,8 +990,8 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       });
     }
 
-    async function addControlsToSegmentEditPanel() {
-      if (!(await hasSelectedFeatures("segment"))) {
+    async function addControlsToEditPanel(panelFeatureType) {
+      if (!(await hasSelectedFeatures(panelFeatureType))) {
         return;
       }
       if (document.getElementById("MapCommentGeo") !== null) {
@@ -975,10 +999,18 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         return; // duplicate avoidance
       }
 
+      const isNode = panelFeatureType === "node";
+      const targetPanel = isNode ? $('#edit-panel .node') : $('#segment-edit-general');
+      if (!targetPanel.length) {
+        console.warn(`Unable to find the ${panelFeatureType} edit panel to append the controls`);
+        return;
+      }
+
       function getFeatureHumanReadableName(type) {
         const defaultSymbol = Symbol.for('DEFAULT');
         const names = {
           segment: 'road',
+          node: 'node',
           mapComment: 'map note',
           permanentHazard: {
             [defaultSymbol]: 'hazard',
@@ -1030,7 +1062,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         );
         bindButtonAction($createBtn, `create ${featureType}`, async () => {
           cancelPendingUseExisting?.();
-          const geometry = await getGeometryForSelectedSegments(geometryOptions);
+          const geometry = await getGeometryForSelectedFeature(panelFeatureType, geometryOptions);
           if (!geometry) {
             return;
           }
@@ -1061,6 +1093,9 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
       // Add MapCommentGeo section
       const rootContainer = $('<div id="MapCommentGeo" />');
+      if (isNode) {
+        rootContainer.css("padding", "var(--space-m, 16px)");
+      }
 
       // Add comment width to section
       rootContainer.append($("<wz-label>Element Width</wz-label>"));
@@ -1086,7 +1121,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         try {
           // Once the user selects an object, we'll no longer have access to the currently selected features
           // And to the edit panel improvements we've added, so we need to "cache" the geometry and width
-          const captured = await getSelectedSegmentsAndWidth();
+          const captured = await captureSelectedFeature(panelFeatureType);
           if (!captured || cancelled) {
             return;
           }
@@ -1120,10 +1155,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
             return;
           }
 
-          const selectionGeometry = getGeometryForLineChains(captured.chains, {
-            width: captured.width,
-            ...getFeatureGeometryOptions(selection.objectType)
-          });
+          const selectionGeometry = captured.buildGeometry(getFeatureGeometryOptions(selection.objectType));
           if (!selectionGeometry) {
             return;
           }
@@ -1142,43 +1174,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
           pendingSelection?.cancel();
           snackbar?.remove();
         }
-      });
-      // Create a school zone by drawing a line on the map, instead of using the whole selected segment
-      const createSchoolZoneFromLineButton = $(
-        '<wz-button style="--space-button-text: 100%;" size="sm" color="text">Create schoolzone using drawline</wz-button>'
-      );
-      bindButtonAction(createSchoolZoneFromLineButton, "create school zone from drawn line", async () => {
-        cancelPendingUseExisting?.();
-        if (!(await ensureSchoolZoneWriteSupport())) {
-          showTemporarySnackbar("Unable to create a school zone right now");
-          return;
-        }
-
-        // Capture the width before drawing, while the segment is still selected
-        const width = (await getUserSelectedWidth()) || DefaultCommentWidth;
-        const lineGeometry = await drawLineGeometry();
-        if (!lineGeometry) {
-          return;
-        }
-
-        // Buffer the drawn line into a polygon covering the road
-        const geometry = getGeometryForLineChains(
-          [{ lineString: lineGeometry, trimStart: true, trimEnd: true }],
-          {
-            width,
-            strictBoundary: false,
-            removeHoles: true,
-          },
-        );
-        if (!geometry) {
-          return;
-        }
-
-        const newFeature = await createSchoolZoneFeature(geometry);
-        if (!newFeature) {
-          return;
-        }
-        await finishFeatureCreation('permanentHazard.schoolZone', newFeature);
       });
 
       mapNoteWidthControls.append(
@@ -1203,17 +1198,52 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
             id: String(venueId),
           };
         }, getFeatureGeometryOptions('venue')),
-        createNewFeatureButton('permanentHazard.schoolZone', createSchoolZoneFeature, getFeatureGeometryOptions('permanentHazard.schoolZone')),
-        createSchoolZoneFromLineButton,
       );
 
-      rootContainer.append(mapNoteWidthControls);
+      if (!isNode) {
+        const createSchoolZoneFromLineButton = $(
+          '<wz-button style="--space-button-text: 100%;" size="sm" color="text">Create schoolzone using drawline</wz-button>'
+        );
+        bindButtonAction(createSchoolZoneFromLineButton, "create school zone from drawn line", async () => {
+          cancelPendingUseExisting?.();
+          if (!(await ensureSchoolZoneWriteSupport())) {
+            showTemporarySnackbar("Unable to create a school zone right now");
+            return;
+          }
 
-      const targetPanel = $('#segment-edit-general');
-      if (!targetPanel.length) {
-        console.warn("Unable to find the segment's general edit panel tab to relatively append the controls");
-        return;
+          // Capture the width before drawing, while the segment is still selected
+          const width = (await getUserSelectedWidth()) || DefaultCommentWidth;
+          const lineGeometry = await drawLineGeometry();
+          if (!lineGeometry) {
+            return;
+          }
+
+          const geometry = getGeometryForLineChains(
+            [{ lineString: lineGeometry, trimStart: true, trimEnd: true }],
+            {
+              width,
+              strictBoundary: false,
+              removeHoles: true,
+            },
+          );
+          if (!geometry) {
+            return;
+          }
+
+          const newFeature = await createSchoolZoneFeature(geometry);
+          if (!newFeature) {
+            return;
+          }
+          await finishFeatureCreation('permanentHazard.schoolZone', newFeature);
+        });
+
+        mapNoteWidthControls.append(
+          createNewFeatureButton('permanentHazard.schoolZone', createSchoolZoneFeature, getFeatureGeometryOptions('permanentHazard.schoolZone')),
+          createSchoolZoneFromLineButton,
+        );
       }
+
+      rootContainer.append(mapNoteWidthControls);
       targetPanel.append(rootContainer);
 
       console.log("WME MapCommentGeometry");
@@ -1252,53 +1282,70 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
     async function getSelectedSegments() {
       const selection = await wmeSdk.Editing.getSelection();
-      if (!selection || selection.objectType !== "segment") {
+      if (selection?.objectType !== "segment") {
         console.error("No road selected!");
         return [];
       }
 
-      const fetched = await Promise.all(
-        selection.ids.map((segmentId) => wmeSdk.DataModel.Segments.getById({ segmentId }).catch(() => null))
-      );
-      return fetched.filter(Boolean);
+      return getSegmentsByIds(selection.ids);
     }
 
-    async function getSelectedSegmentsAndWidth() {
+    async function captureSelectedFeature(featureType) {
+      if (featureType === "node") {
+        const node = await getSelectedNode();
+        if (!node?.geometry) {
+          return null;
+        }
+
+        const width =
+          (await getUserSelectedWidth(
+            () => getSegmentsByIds(node.connectedSegmentIds ?? []),
+            DefaultCommentWidth
+          )) || DefaultCommentWidth;
+        return {
+          width,
+          buildGeometry: () => getGeometryForNode(node, width),
+        };
+      }
+
       const segments = await getSelectedSegments();
       if (segments.length === 0) {
         return null;
       }
 
       const chains = buildSegmentChains(segments);
-      const width = await getUserSelectedWidth(segments);
+      const width = await getUserSelectedWidth(() => segments);
       if (!width) {
         return null;
       }
-      return { chains, width };
+      return {
+        width,
+        buildGeometry: (options) => getGeometryForLineChains(chains, { ...options, width }),
+      };
     }
 
-    async function getGeometryForSelectedSegments(options) {
-      const captured = await getSelectedSegmentsAndWidth();
+    async function getGeometryForSelectedFeature(featureType, options) {
+      const captured = await captureSelectedFeature(featureType);
       if (!captured) {
         return null;
       }
 
       console.log(`Comment width: ${captured.width}`);
-      return getGeometryForLineChains(captured.chains, {
-        ...options,
-        width: captured.width,
-      });
+      return captured.buildGeometry(options);
     }
 
-    async function getUserSelectedWidth(selectedSegments = null) {
+    async function getUserSelectedWidth(resolveSegments = getSelectedSegments, fallbackWidth = null) {
       const selCommentWidth = document.getElementById("CommentWidth");
       if (!selCommentWidth) {
         return DefaultCommentWidth;
       }
       if (selCommentWidth.value === "SEG_WIDTH") {
-        const segments = selectedSegments ?? (await getSelectedSegments());
+        const segments = await resolveSegments();
         if (segments.length === 0) {
-          return null;
+          if (fallbackWidth !== null) {
+            setlastCommentWidth(NaN);
+          }
+          return fallbackWidth;
         }
 
         const width = await getWidthOfSegments(segments);
@@ -1378,7 +1425,8 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     intLanguageStrings();
 
     const editorHandlers = {
-      segment: addControlsToSegmentEditPanel,
+      segment: () => addControlsToEditPanel("segment"),
+      node: () => addControlsToEditPanel("node"),
       mapComment: addControlsToMapCommentEditPanel,
     };
 
