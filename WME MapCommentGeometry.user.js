@@ -59,7 +59,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 */
 
 (async function () {
-  const UPDATE_NOTES = "Migrated to the async WME SDK";
+  const UPDATE_NOTES = "Simplified custom arrow and road polygons<br>Changed how multi-segment polygons are created";
   const SCRIPT_NAME = GM_info.script.name;
   const SCRIPT_VERSION = GM_info.script.version;
   const idTitle = 0;
@@ -68,6 +68,8 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
   const COMMENT_WIDTH_OPTIONS = new Set([10, 20, 30, 40, 50, 100]);
   const DEG_TO_RAD = Math.PI / 180;
   const SNACKBAR_AUTO_REMOVE_MS = 5000;
+  const BUFFER_STEPS = 4;
+  const SIMPLIFY_OPTIONS = { tolerance: 0.000003, highQuality: true };
 
   let wmeSdk;
   let sdkPlusInitPromise = null;
@@ -177,7 +179,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
   // sel.attributes.roadType: 1 = Street, 2 = PS, 3 = Freeway, 4 = Ramp, 6 = MH, 7 = mH, 8 = Offroad, 17 = Private, 20 = Parking lot
   //	const CommentWidths = [15,20,40,15,15,30,30];
   const DefaultCommentWidth = 10;
-  let TheCommentWidth;
 
   const LAYER_CHECKBOX_WAIT_MS = 1000;
   const FEATURE_LAYERS = {
@@ -438,7 +439,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     const leftWing = turf.destination(turf.point(lastPoint), arrowSize, direction + 90, { units: "meters" });
     const rightWing = turf.destination(turf.point(lastPoint), arrowSize, direction - 90, { units: "meters" });
 
-    const surroundedLine = turf.buffer(line, arrowSize / 3, { units: "meters", steps: 4 });
+    const surroundedLine = turf.buffer(line, arrowSize / 3, { units: "meters", steps: BUFFER_STEPS });
 
     const arrowHead = turf.polygon([
       [
@@ -574,8 +575,12 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     if (!lineGeometry) {
       return;
     }
-    const curvedLine = turf.bezierSpline(lineGeometry, { sharpness: 0.1 }).geometry;
-    const arrowGeometry = convertLineToArrow(curvedLine);
+    let arrowLine = lineGeometry;
+    if (lineGeometry.coordinates.length > 2) {
+      const curvedLine = turf.bezierSpline(lineGeometry, { sharpness: 0.1 }).geometry;
+      arrowLine = turf.simplify(curvedLine, SIMPLIFY_OPTIONS);
+    }
+    const arrowGeometry = turf.simplify(convertLineToArrow(arrowLine), SIMPLIFY_OPTIONS);
     await updateSelectedFeatureGeometry(arrowGeometry, selection);
   }
 
@@ -819,6 +824,133 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     return Math.round(value * conversionFactor);
   }
 
+  function buildSegmentChains(segments) {
+    const connectedByNodeId = new Map();
+    const linkNode = (nodeId, segment) => {
+      if (nodeId === null || nodeId === undefined) {
+        return;
+      }
+      const connected = connectedByNodeId.get(nodeId);
+      if (connected) {
+        connected.push(segment);
+      } else {
+        connectedByNodeId.set(nodeId, [segment]);
+      }
+    };
+
+    for (const segment of segments) {
+      linkNode(segment.fromNodeId, segment);
+      linkNode(segment.toNodeId, segment);
+    }
+
+    const getDegree = (nodeId) => connectedByNodeId.get(nodeId)?.length ?? 0;
+
+    const visited = new Set();
+    const chains = [];
+
+    const walkChain = (startSegment, startNodeId) => {
+      visited.add(startSegment.id);
+      const coordinates = [...startSegment.geometry.coordinates];
+      let endNodeId = startSegment.toNodeId;
+      if (startSegment.fromNodeId !== startNodeId) {
+        coordinates.reverse();
+        endNodeId = startSegment.fromNodeId;
+      }
+
+      while (getDegree(endNodeId) === 2) {
+        const nextSegment = connectedByNodeId
+          .get(endNodeId)
+          .find((candidate) => !visited.has(candidate.id));
+        if (!nextSegment) {
+          break;
+        }
+        visited.add(nextSegment.id);
+        const nextCoords = [...nextSegment.geometry.coordinates];
+        if (nextSegment.fromNodeId === endNodeId) {
+          endNodeId = nextSegment.toNodeId;
+        } else {
+          nextCoords.reverse();
+          endNodeId = nextSegment.fromNodeId;
+        }
+        coordinates.pop();
+        coordinates.push(...nextCoords);
+      }
+
+      chains.push({
+        lineString: {
+          type: "LineString",
+          coordinates,
+        },
+        trimStart: getDegree(startNodeId) <= 1,
+        trimEnd: getDegree(endNodeId) <= 1,
+      });
+    };
+
+    for (const segment of segments) {
+      if (visited.has(segment.id)) {
+        continue;
+      }
+      if (getDegree(segment.fromNodeId) !== 2) {
+        walkChain(segment, segment.fromNodeId);
+      } else if (getDegree(segment.toNodeId) !== 2) {
+        walkChain(segment, segment.toNodeId);
+      }
+    }
+
+    for (const segment of segments) {
+      if (!visited.has(segment.id)) {
+        walkChain(segment, segment.fromNodeId);
+      }
+    }
+
+    return chains;
+  }
+
+  function getGeometryForLineChains(chains, options) {
+    const bufferedFeatures = chains.map((chain) => {
+      let targetLine = chain.lineString;
+      if (options.strictBoundary && (chain.trimStart || chain.trimEnd)) {
+        const totalLength = turf.length(targetLine, { units: 'meters' });
+        const inset = options.width / 2 + 1; // spare an extra meter
+        const startTrim = chain.trimStart ? inset : 0;
+        const endTrim = chain.trimEnd ? inset : 0;
+        if (totalLength > startTrim + endTrim) {
+          targetLine = turf.lineSliceAlong(
+            targetLine,
+            startTrim,
+            totalLength - endTrim,
+            { units: 'meters' },
+          );
+        }
+      }
+
+      return turf.buffer(targetLine, options.width / 2, {
+        units: 'meters',
+        steps: BUFFER_STEPS,
+      });
+    });
+
+    let mergedFeature = bufferedFeatures[0];
+    if (bufferedFeatures.length > 1) {
+      mergedFeature = turf.union(turf.featureCollection(bufferedFeatures));
+      if (!mergedFeature?.geometry || mergedFeature.geometry.type !== 'Polygon') {
+        showTemporarySnackbar("Selected roads must be connected or close enough to form one area");
+        return null;
+      }
+    }
+
+    if (!mergedFeature?.geometry) {
+      return null;
+    }
+
+    let geometry = mergedFeature.geometry;
+    if (options.removeHoles) {
+      geometry = removeHolesFromGeometry(geometry);
+    }
+
+    return turf.simplify(geometry, SIMPLIFY_OPTIONS);
+  }
+
   async function init() {
     var langText;
     let cancelPendingUseExisting = null;
@@ -988,10 +1120,13 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
             return;
           }
 
-          const selectionGeometry = getGeometryForLineString(captured.lineString, {
+          const selectionGeometry = getGeometryForLineChains(captured.chains, {
             width: captured.width,
             ...getFeatureGeometryOptions(selection.objectType)
           });
+          if (!selectionGeometry) {
+            return;
+          }
           const isUpdated = await updateSelectedFeatureGeometry(selectionGeometry, selection);
           if (!isUpdated) {
             showTemporarySnackbar(`Unable to update the ${getFeatureHumanReadableName(selection.objectType)}`);
@@ -1027,11 +1162,17 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         }
 
         // Buffer the drawn line into a polygon covering the road
-        const geometry = getGeometryForLineString(lineGeometry, {
-          width,
-          strictBoundary: false,
-          removeHoles: true,
-        });
+        const geometry = getGeometryForLineChains(
+          [{ lineString: lineGeometry, trimStart: true, trimEnd: true }],
+          {
+            width,
+            strictBoundary: false,
+            removeHoles: true,
+          },
+        );
+        if (!geometry) {
+          return;
+        }
 
         const newFeature = await createSchoolZoneFeature(geometry);
         if (!newFeature) {
@@ -1076,155 +1217,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       targetPanel.append(rootContainer);
 
       console.log("WME MapCommentGeometry");
-    }
-
-    function getSegmentsPath(segmentIds, getSegment, getConnectedSegments) {
-      const visitedSegments = new Set();
-      const forwardResult = [],
-        backwardResult = [];
-
-      // Convert segmentIds to a Set for quick lookup
-      const validSegmentIds = new Set(segmentIds);
-
-      // Start traversal from the first segment in the list
-      const initialSegmentId = segmentIds[0];
-      const { fromNodeId, toNodeId } = getSegment(initialSegmentId);
-
-      // Queues for forward and backward traversal
-      const forwardQueue = [];
-      const backwardQueue = [];
-
-      const addToQueue = (queue, nextNodeId) => {
-        const connectedSegments = getConnectedSegments(nextNodeId);
-        for (const connectedSegment of connectedSegments) {
-          if (!validSegmentIds.has(connectedSegment) || visitedSegments.has(connectedSegment)) continue;
-          queue.push({ segmentId: connectedSegment, currentNodeId: nextNodeId });
-        }
-      };
-
-      forwardResult.push({ segmentId: initialSegmentId, direction: "fwd" });
-      visitedSegments.add(initialSegmentId);
-      addToQueue(forwardQueue, toNodeId);
-      addToQueue(backwardQueue, fromNodeId);
-
-      while (forwardQueue.length > 0) {
-        const { segmentId, currentNodeId } = forwardQueue.shift();
-
-        if (visitedSegments.has(segmentId)) continue;
-        visitedSegments.add(segmentId);
-
-        // Query segment details
-        const { fromNodeId, toNodeId } = getSegment(segmentId);
-
-        // Determine the segment's direction
-        const direction = currentNodeId === fromNodeId ? "fwd" : "rev";
-        forwardResult.push({ segmentId, direction });
-
-        // Get the next node to traverse
-        const nextNodeId = direction === "fwd" ? toNodeId : fromNodeId;
-        addToQueue(forwardQueue, nextNodeId);
-      }
-
-      while (backwardQueue.length > 0) {
-        const { segmentId, currentNodeId } = backwardQueue.shift();
-
-        if (visitedSegments.has(segmentId)) continue;
-        visitedSegments.add(segmentId);
-
-        // Query segment details
-        const { fromNodeId, toNodeId } = getSegment(segmentId);
-
-        // Determine the segment's direction
-        const direction = currentNodeId === fromNodeId ? "rev" : "fwd";
-        backwardResult.push({ segmentId, direction });
-
-        // Get the next node to traverse
-        const nextNodeId = direction === "fwd" ? fromNodeId : toNodeId;
-        addToQueue(backwardQueue, nextNodeId);
-      }
-
-      return [...backwardResult.reverse(), ...forwardResult];
-    }
-
-    function mergeSegmentsGeometry(segments) {
-      if (segments.length === 1) {
-        return {
-          type: 'LineString',
-          coordinates: [...segments[0].geometry.coordinates],
-        };
-      }
-
-      const segmentMap = new Map();
-      const segmentIds = [];
-      const connectedByNodeId = new Map();
-      const linkNode = (nodeId, segmentId) => {
-        if (nodeId === null || nodeId === undefined) {
-          return;
-        }
-        const connected = connectedByNodeId.get(nodeId);
-        if (connected) {
-          connected.push(segmentId);
-        } else {
-          connectedByNodeId.set(nodeId, [segmentId]);
-        }
-      };
-
-      for (const segment of segments) {
-        segmentMap.set(segment.id, segment);
-        segmentIds.push(segment.id);
-        linkNode(segment.fromNodeId, segment.id);
-        linkNode(segment.toNodeId, segment.id);
-      }
-
-      const segmentsPath = getSegmentsPath(
-        segmentIds,
-        (segmentId) => segmentMap.get(segmentId),
-        (nodeId) => connectedByNodeId.get(nodeId) ?? []
-      );
-
-      const coordinates = segmentsPath.reduce((points, { segmentId, direction }) => {
-        const segment = segmentMap.get(segmentId);
-        const segmentGeometry = [...segment.geometry.coordinates];
-        if (direction === "rev") {
-          segmentGeometry.reverse();
-        }
-
-        // Remove the last point of the previous segment to avoid duplicate points
-        if (points.length > 0) {
-          points.pop();
-        }
-        return points.concat(segmentGeometry);
-      }, []);
-
-      return {
-        type: 'LineString',
-        coordinates,
-      };
-    }
-
-    function getGeometryForLineString(lineString, options) {
-      let targetLine = lineString;
-      if (options.strictBoundary) {
-        const totalLength = turf.length(targetLine, { units: 'meters' });
-        const inset = options.width / 2 + 1; // spare an extra meter
-        if (totalLength > inset * 2) {
-          targetLine = turf.lineSliceAlong(
-            targetLine,
-            inset,
-            totalLength - inset,
-            { units: 'meters' },
-          );
-        }
-      }
-
-      let geometry = convertToLandmark(targetLine, options.width);
-
-      // Remove holes from geometry if requested
-      if (options.removeHoles) {
-        geometry = removeHolesFromGeometry(geometry);
-      }
-
-      return geometry;
     }
 
     async function getWidthOfSegments(segments) {
@@ -1277,12 +1269,12 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         return null;
       }
 
-      const lineString = mergeSegmentsGeometry(segments);
+      const chains = buildSegmentChains(segments);
       const width = await getUserSelectedWidth(segments);
       if (!width) {
         return null;
       }
-      return { lineString, width };
+      return { chains, width };
     }
 
     async function getGeometryForSelectedSegments(options) {
@@ -1292,7 +1284,7 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       }
 
       console.log(`Comment width: ${captured.width}`);
-      return getGeometryForLineString(captured.lineString, {
+      return getGeometryForLineChains(captured.chains, {
         ...options,
         width: captured.width,
       });
@@ -1317,15 +1309,6 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
         setlastCommentWidth(width);
         return width;
       }
-    }
-
-    /**
-     * Converts a GeoJSON geometry (usually a LineString) to a Landmark (Polygon) geometry.
-     * @param geometry The GeoJSON geometry to convert.
-     * @param width The width (in meters) of the landmark.
-     */
-    function convertToLandmark(geometry, width = TheCommentWidth) {
-      return turf.buffer(geometry, width / 2, { units: "meters" }).geometry;
     }
 
     // 2013-06-09: Save current comment Width
