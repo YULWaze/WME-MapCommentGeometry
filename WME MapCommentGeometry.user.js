@@ -593,6 +593,51 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
     });
   }
 
+  function geoJsonToWkt(geometry) {
+    if (!geometry?.type || !geometry.coordinates) {
+      throw new Error("Unsupported geometry for WKT conversion");
+    }
+
+    const formatRing = (ring) => `(${ring.map(([x, y]) => `${x} ${y}`).join(", ")})`;
+
+    if (geometry.type === "Polygon") {
+      return `POLYGON(${geometry.coordinates.map(formatRing).join(", ")})`;
+    }
+
+    if (geometry.type === "MultiPolygon") {
+      const polygons = geometry.coordinates
+        .map((polygon) => `(${polygon.map(formatRing).join(", ")})`)
+        .join(", ");
+      return `MULTIPOLYGON(${polygons})`;
+    }
+
+    throw new Error(`Unsupported geometry type for WKT conversion: ${geometry.type}`);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to execCommand fallback
+      }
+    }
+
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      return document.execCommand("copy");
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+
   function createSnackbar(options) {
     const { label, button, closeAutomatically = true, showCloseButton = true } = options;
 
@@ -1256,6 +1301,24 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
           createSchoolZoneFromLineButton,
         );
       }
+
+      const $copyPolygonBtn = $(
+        '<wz-button style="--space-button-text: 100%;" size="sm" color="text">Copy Polygon</wz-button>'
+      );
+      bindButtonAction($copyPolygonBtn, "copy polygon WKT", async () => {
+        cancelPendingUseExisting?.();
+        const geometry = await getGeometryForSelectedFeature(panelFeatureType, {});
+        if (!geometry) {
+          return;
+        }
+        const wkt = geoJsonToWkt(geometry);
+        const copied = await copyTextToClipboard(wkt);
+        showTemporarySnackbar(
+          copied ? "Polygon WKT copied to clipboard" : "Unable to copy polygon WKT to clipboard"
+        );
+      });
+
+      mapNoteWidthControls.append($copyPolygonBtn);
 
       rootContainer.append(mapNoteWidthControls);
       targetPanel.append(rootContainer);
