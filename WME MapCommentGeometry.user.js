@@ -1102,6 +1102,20 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       const mapNoteWidthControls = $('<div style="display: flex; flex-wrap: wrap; gap: 4px 12px;" />');
       mapNoteWidthControls.append(selCommentWidth);
 
+      if (!isNode) {
+        const outsidePerimeterCheckbox = $(
+          '<wz-checkbox id="OutsidePerimeter" style="width: 100%; margin: 4px 0;">Outside perimeter</wz-checkbox>'
+        );
+        if (getLastOutsidePerimeter()) {
+          outsidePerimeterCheckbox.attr("checked", true);
+          outsidePerimeterCheckbox[0].checked = true;
+        }
+        outsidePerimeterCheckbox.on("change", (e) => {
+          setLastOutsidePerimeter(Boolean(e.target.checked));
+        });
+        mapNoteWidthControls.append(outsidePerimeterCheckbox);
+      }
+
       const $useBtn = $(
         `<wz-button style="--space-button-text: 100%;" size="sm" color="text">${getString(
           idExistingMapComment
@@ -1314,13 +1328,19 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
       }
 
       const chains = buildSegmentChains(segments);
+      const outsidePerimeter = isOutsidePerimeterEnabled();
       const width = await getUserSelectedWidth(() => segments);
       if (!width) {
         return null;
       }
       return {
         width,
-        buildGeometry: (options) => getGeometryForLineChains(chains, { ...options, width }),
+        buildGeometry: (options) =>
+          getGeometryForLineChains(chains, {
+            ...options,
+            width,
+            ...(outsidePerimeter ? { strictBoundary: false, removeHoles: true } : {}),
+          }),
       };
     }
 
@@ -1332,6 +1352,32 @@ See simplify.js by Volodymyr Agafonkin (https://github.com/mourner/simplify-js)
 
       console.log(`Comment width: ${captured.width}`);
       return captured.buildGeometry(options);
+    }
+
+    function isOutsidePerimeterEnabled() {
+      const checkbox = document.getElementById("OutsidePerimeter");
+      return Boolean(checkbox && checkbox.checked);
+    }
+
+    function setLastOutsidePerimeter(enabled) {
+      if (typeof Storage !== "undefined") {
+        try {
+          sessionStorage.setItem("OutsidePerimeter", enabled ? "true" : "false");
+        } catch (error) {
+          console.warn(`${SCRIPT_NAME}: Failed to save outside perimeter setting.`, error);
+        }
+      }
+    }
+
+    function getLastOutsidePerimeter() {
+      if (typeof Storage !== "undefined") {
+        try {
+          return sessionStorage.getItem("OutsidePerimeter") === "true";
+        } catch (error) {
+          console.warn(`${SCRIPT_NAME}: Failed to read outside perimeter setting.`, error);
+        }
+      }
+      return false;
     }
 
     async function getUserSelectedWidth(resolveSegments = getSelectedSegments, fallbackWidth = null) {
